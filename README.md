@@ -63,6 +63,7 @@ Gemini admission is tracked per **quota group and model**. Put keys from the sam
 | Understand model selection, account discovery and quota accounting | [Routing](docs/routing.md) · [Architecture and workflow, in Italian](docs/architecture-workflow.md) |
 | Deploy the service, operate the dashboard or recover configuration | [Operations](docs/operations.md) |
 | Connect a Codex account or manage its runtime | [Codex provider](docs/codex-account.md) · [Runtime updates](docs/codex-runtime-updates.md) |
+| Serve agent harnesses (Codex CLI, Claude Code, OpenCode...) with tool calling | [Agentic gateway](docs/agentic-gateway.md) · [Compatibility](docs/agentic/compatibility.md) · [Security](docs/agentic/security.md) |
 | Check which Gemini models individual accounts can actually use | [Account census](docs/gemini-account-census.md) |
 
 ## Development

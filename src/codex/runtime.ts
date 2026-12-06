@@ -35,6 +35,27 @@ export interface CodexRuntimeOptions {
   rpcTimeoutMs?: number;
   /** Private auth storage must not be in any application/backup tree. */
   excludedDirectories?: string[];
+  /**
+   * Mode B (external dynamic tool bridge). A bridge runtime is a separate process that
+   * never serves Mode A text inference, keeps the same restricted config, and accepts
+   * only `item/tool/call` server requests for its own thread.
+   */
+  bridge?: boolean;
+}
+
+/** Receives bridge-mode protocol traffic for exactly one thread. */
+export interface CodexBridgeSink {
+  readonly threadId: string;
+  notification(method: string, params: Record<string, any>): void;
+  toolCall(rpcId: number | string, params: Record<string, any>): void;
+  closed(code: string): void;
+}
+
+export type CodexDynamicFunctionSpec = { type: 'function'; name: string; description: string; inputSchema: unknown };
+export type CodexDynamicToolSpec = CodexDynamicFunctionSpec | { type: 'namespace'; name: string; description: string; tools: CodexDynamicFunctionSpec[] };
+export interface CodexDynamicToolResult {
+  contentItems: Array<{ type: 'inputText'; text: string } | { type: 'inputImage'; imageUrl: string }>;
+  success: boolean;
 }
 
 export interface CodexAccountState {
@@ -84,6 +105,7 @@ export class CodexRuntime {
   private login: Login | null = null;
   private inference: ActiveInference | null = null;
   private generating = false;
+  private bridgeSink: CodexBridgeSink | null = null;
   private closed = false;
   private modelCatalog: CodexModel[] = [];
   private state: CodexAccountState;
@@ -238,6 +260,7 @@ export class CodexRuntime {
 
   /** One finite, tool-free inference in a fresh thread. No MCP or chat UI. */
   async generate(input: CodexInferenceInput): Promise<CodexInferenceResult> {
+    if (this.options.bridge) throw new CodexRuntimeError('codex_mode_mismatch');
     if (this.generating) throw new CodexRuntimeError('codex_busy');
     if (this.login?.state.status === 'pending') throw new CodexRuntimeError('codex_login_in_progress');
     if (input.signal?.aborted) throw new CodexRuntimeError('codex_cancelled');
@@ -299,6 +322,77 @@ export class CodexRuntime {
       this.inference = null; this.generating = false;
       if (active.threadId && this.child) void this.rpc('thread/unsubscribe', { threadId: active.threadId }).catch(() => undefined);
     }
+  }
+
+  /**
+   * Mode B: open one ephemeral thread with the client's dynamic tools. Same restricted
+   * runtime config and post-start verification as Mode A; only the tool list differs.
+   */
+  async bridgeStartThread(input: { model: string; reasoningEffort: string; developerInstructions: string;
+    dynamicTools: CodexDynamicToolSpec[]; sink: (threadId: string) => CodexBridgeSink }): Promise<string> {
+    if (!this.options.bridge) throw new CodexRuntimeError('codex_mode_mismatch');
+    if (this.bridgeSink) throw new CodexRuntimeError('codex_busy');
+    if (this.login?.state.status === 'pending') throw new CodexRuntimeError('codex_login_in_progress');
+    await this.ensureStarted();
+    await this.readAccount();
+    if (!this.state.authenticated) throw new CodexRuntimeError('codex_auth_required');
+    if (!this.modelCatalog.length) await this.models();
+    const model = this.modelCatalog.find((item) => item.model === input.model);
+    if (!model) throw new CodexRuntimeError('codex_model_unavailable');
+    if (!model.supportedReasoningEfforts.includes(input.reasoningEffort)) throw new CodexRuntimeError('codex_reasoning_unsupported');
+    const cwd = join(this.options.profileDirectory, 'account-cwd');
+    const opened = await this.rpc('thread/start', {
+      model: input.model, allowProviderModelFallback: false, ephemeral: true, cwd,
+      environments: [], runtimeWorkspaceRoots: [], selectedCapabilityRoots: [], dynamicTools: input.dynamicTools,
+      approvalPolicy: 'never', approvalsReviewer: 'user', sandbox: 'read-only',
+      baseInstructions: 'You are the model behind an external agent harness. You can act only by calling the function tools supplied for this thread; the harness executes them and returns results. You have no shell, files, network, apps, plans or delegation of your own. Do not expose hidden reasoning.',
+      developerInstructions: input.developerInstructions, config: restrictedConfig(),
+    });
+    if (typeof opened.thread?.id !== 'string' || opened.model !== input.model || opened.approvalPolicy !== 'never'
+      || opened.sandbox?.type !== 'readOnly' || opened.cwd !== cwd || (opened.instructionSources?.length ?? 0)
+      || (opened.runtimeWorkspaceRoots?.length ?? 0)) {
+      this.stopProcess('codex_restrictions_unverified');
+      throw new CodexRuntimeError('codex_restrictions_unverified');
+    }
+    this.bridgeSink = input.sink(opened.thread.id);
+    return opened.thread.id;
+  }
+
+  async bridgeStartTurn(input: { threadId: string; model: string; reasoningEffort: string; text: string }): Promise<string> {
+    if (!this.options.bridge || this.bridgeSink?.threadId !== input.threadId) throw new CodexRuntimeError('codex_mode_mismatch');
+    if (!input.text || Buffer.byteLength(input.text) > 4 * 1_048_576) throw new CodexRuntimeError('codex_invalid_input');
+    const started = await this.rpc('turn/start', {
+      threadId: input.threadId, model: input.model, effort: input.reasoningEffort,
+      environments: [], runtimeWorkspaceRoots: [], summary: 'none',
+      input: [{ type: 'text', text: input.text, text_elements: [] }],
+    });
+    if (typeof started.turn?.id !== 'string') throw new CodexRuntimeError('codex_turn_mismatch');
+    return started.turn.id;
+  }
+
+  /** Append prior conversation as raw Responses items (model-visible history) to a fresh bridge thread. */
+  async bridgeInjectItems(threadId: string, items: unknown[]): Promise<void> {
+    if (!this.options.bridge || this.bridgeSink?.threadId !== threadId) throw new CodexRuntimeError('codex_mode_mismatch');
+    if (items.length === 0) return;
+    if (items.length > 4_096 || Buffer.byteLength(JSON.stringify(items)) > 16 * 1_048_576) throw new CodexRuntimeError('codex_invalid_input');
+    await this.rpc('thread/inject_items', { threadId, items });
+  }
+
+  /** Add user input to the active turn (e.g. text a harness sends alongside tool results). */
+  async bridgeSteer(threadId: string, turnId: string, text: string): Promise<void> {
+    if (!this.options.bridge || this.bridgeSink?.threadId !== threadId) throw new CodexRuntimeError('codex_mode_mismatch');
+    await this.rpc('turn/steer', { threadId, expectedTurnId: turnId, input: [{ type: 'text', text, text_elements: [] }] });
+  }
+
+  /** Answer one pending `item/tool/call` request with the harness-provided result. */
+  bridgeRespond(rpcId: number | string, result: CodexDynamicToolResult): void {
+    if (!this.options.bridge || !this.bridgeSink) throw new CodexRuntimeError('codex_mode_mismatch');
+    this.send({ id: rpcId, result });
+  }
+
+  async bridgeInterrupt(threadId: string, turnId: string): Promise<void> {
+    if (!this.options.bridge || this.bridgeSink?.threadId !== threadId) return;
+    await this.rpc('turn/interrupt', { threadId, turnId }, 5_000).catch(() => undefined);
   }
 
   async close(): Promise<void> {
@@ -463,6 +557,14 @@ export class CodexRuntime {
 
   private notification(message: Json): void {
     const params = message.params ?? {};
+    if (this.bridgeSink) {
+      if (message.method === 'account/updated') {
+        this.state.authenticated = false; this.state.modelAvailable = false;
+        this.state.reasonCode = 'codex_account_recheck_required';
+      }
+      if (params.threadId === this.bridgeSink.threadId) this.bridgeSink.notification(String(message.method), params);
+      return;
+    }
     if (message.method === 'account/login/completed' && this.login && params.loginId === this.login.loginId) {
       const expired = this.now() >= this.login.state.expiresAt || this.login.state.status !== 'pending';
       if (!expired) this.clearLoginSecret(this.login, params.success === true ? 'completed' : 'failed',
@@ -512,7 +614,13 @@ export class CodexRuntime {
   }
 
   private async handleServerRequest(message: Json): Promise<void> {
+    const sink = this.bridgeSink;
+    if (sink && message.method === 'item/tool/call' && message.params?.threadId === sink.threadId) {
+      sink.toolCall(message.id, message.params);
+      return;
+    }
     this.send({ id: message.id, error: { code: -32601, message: 'Inference-only runtime: capability denied' } });
+    if (sink) { this.stopProcess('codex_capability_denied'); return; }
     this.inference?.reject(new CodexRuntimeError('codex_capability_denied'));
   }
 
@@ -538,6 +646,9 @@ export class CodexRuntime {
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(new CodexRuntimeError(reasonCode)); }
     this.pending.clear();
     this.inference?.reject(new CodexRuntimeError(reasonCode));
+    const sink = this.bridgeSink;
+    this.bridgeSink = null;
+    sink?.closed(reasonCode);
     if (this.login?.state.status === 'pending') this.clearLoginSecret(this.login, 'failed', reasonCode);
     child?.stdin.destroy();
     child?.kill('SIGTERM');

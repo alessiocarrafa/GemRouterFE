@@ -82,6 +82,12 @@ import { AppStore, type ApiAppRecord } from './store/appStore.js';
 import { CompatibilityStore } from './store/compatibilityStore.js';
 import { InteractionStore } from './store/interactions.js';
 import { loadUiAsset, renderAppShell } from './ui.js';
+import { buildAgentic } from './agentic/index.js';
+import { readAgenticConfig } from './agentic/config.js';
+import { isAgenticChatBody } from './agentic/adapters/chat.js';
+import { isAgenticResponsesBody } from './agentic/adapters/responses.js';
+import { wantsAgentic } from './agentic/http.js';
+import { sanitizeAgenticPolicy } from './agentic/policy.js';
 
 const PROJECT_NAME = 'GemRouter';
 const SERVICE_NAME = 'gem-router';
@@ -166,6 +172,27 @@ try {
 config.codex.models = [...knownCodexModels];
 config.modelIds = [...new Set([...config.modelIds, ...knownCodexModels])];
 codexLlm.onOutcome = (id, code) => { telegramAlerts.recordOutcome(id, code); telegramAlerts.observe(codexLlm); };
+
+// Agentic gateway (tool calling). Disabled unless GEMROUTER_AGENTIC_ENABLED=true; every
+// capability additionally needs a per-app grant. See docs/agentic-gateway.md.
+const agenticConfig = readAgenticConfig(process.env, config.rootDir);
+const agentic = buildAgentic({
+  config: agenticConfig,
+  dataDir: config.dataDir,
+  gemini: { client: geminiApiLlm, enabled: () => config.geminiApi.enabled },
+  nvidia: { enabled: config.nvidia.enabled, apiKey: config.nvidia.apiKey, baseUrl: config.nvidia.baseUrl,
+    timeoutMs: config.nvidia.timeoutMs, maxConcurrency: config.nvidia.maxConcurrency },
+  codex: {
+    enabled: config.codex.enabled,
+    models: () => config.codex.models,
+    createRuntime: (appId) => codexLlm.createBridgeRuntime(appStore.findById(appId)?.codexAccountId),
+    reasoningEffort: (appId, requested) => requested ?? appStore.findById(appId)?.codexReasoningEffort ?? config.codex.reasoningEffort,
+  },
+});
+const legacyModelIds = new Set(config.modelIds.map((modelId) => modelId.toLowerCase()));
+const agenticOnlyModelIds = new Set(agentic.agenticOnlyModelIds().filter((modelId) => !legacyModelIds.has(modelId)));
+config.modelIds = [...new Set([...config.modelIds, ...agenticOnlyModelIds])];
+const isAgenticOnlyModel = (modelId: string): boolean => agenticOnlyModelIds.has(modelId.trim().toLowerCase());
 function syncCodexCatalog() {
   const models = codexLlm.models().map((m) => m.model);
   const additions = models.filter((m) => !knownCodexModels.has(m));
@@ -179,6 +206,18 @@ function syncCodexCatalog() {
   }
   return result;
 }
+
+const agenticGateway = agentic.createGateway({
+  isModelAllowed: (clientApp, modelId) => appStore.isModelAllowed(clientApp as ApiAppRecord, modelId),
+  defaultModel: () => agenticConfig.fallbackModels[0] ?? config.freeTierPolicy.fallbackModelIds[0],
+  audit: (event) => audit.write(event),
+  record: (entry) => interactions.record({
+    requestId: entry.requestId, appId: entry.app.id, appName: entry.app.name, route: entry.route, model: entry.model,
+    requestedModel: entry.model, backendModel: entry.backendModel ?? undefined, prompt: entry.prompt, response: entry.response,
+    usage: entry.usage, status: entry.status, statusCode: entry.statusCode, latencyMs: entry.latencyMs, provider: entry.provider ?? undefined,
+    fallbackReason: entry.fallbackReason, finishReason: entry.finishReason as LLMResponse['finishReason'], error: entry.error,
+  }),
+});
 
 const bootstrapApp = appStore.ensureBootstrapApp({
   name: config.bootstrapApp.name,
@@ -225,7 +264,7 @@ app.addHook('onReady', async () => {
   void codexRuntime.check();
   codexUpdateTimer = setInterval(() => { void codexRuntime.check(); }, 6 * 60 * 60_000); codexUpdateTimer.unref();
 });
-app.addHook('onClose', async () => { clearInterval(codexRefreshTimer); clearInterval(codexUpdateTimer); await codexRuntime.close(); await codexLlm.close(); await telegramAlerts.close(); });
+app.addHook('onClose', async () => { await agentic.bridge?.closeAll(); clearInterval(codexRefreshTimer); clearInterval(codexUpdateTimer); await codexRuntime.close(); await codexLlm.close(); await telegramAlerts.close(); });
 app.addHook('onRequest', async (request, reply) => {
   const pathname = request.url.split('?')[0];
   if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method)
@@ -633,6 +672,7 @@ function ensureModelAllowed(
 function isConfiguredTextModel(modelId: string): boolean {
   const normalized = normalizeModelId(modelId);
   if (normalized === GEMINI_DECISION_MODEL) return false;
+  if (isAgenticOnlyModel(normalized)) return false;
   if (config.freeTierPolicy.textModelIds.includes(normalized)) return true;
   return config.modelIds.map((model) => model.toLowerCase()).includes(normalized) &&
     !config.freeTierPolicy.audioModelIds.includes(normalized) &&
@@ -1927,6 +1967,9 @@ async function handleChatCompletionsRequest(
   }
   const access = await ensureClientAccess(request, reply);
   if (!access) return reply;
+  if (wantsAgentic(isAgenticChatBody(request.body), (request.body as { model?: unknown } | undefined)?.model, isAgenticOnlyModel)) {
+    try { return await agenticGateway.handle('chat', request, reply, access.app); } finally { access.release(); }
+  }
 
   let parsed: ReturnType<typeof parseChatCompletionsRequest>;
   try {
@@ -2198,6 +2241,9 @@ async function handleResponsesRequest(
   if (!ensureOpenAiSurfaceEnabled('openai', reply)) return reply;
   const access = await ensureClientAccess(request, reply);
   if (!access) return reply;
+  if (wantsAgentic(isAgenticResponsesBody(request.body), (request.body as { model?: unknown } | undefined)?.model, isAgenticOnlyModel)) {
+    try { return await agenticGateway.handle('responses', request, reply, access.app); } finally { access.release(); }
+  }
 
   let parsed: ReturnType<typeof parseResponsesRequest>;
   try {
@@ -4028,12 +4074,76 @@ app.get('/v1/provider/quota', async (request, reply) => {
   }
 });
 
-app.post<{ Body: ChatCompletionsRequest }>('/v1/chat/completions', async (request, reply) =>
+// Agent harness requests carry whole conversations; the larger limit applies only when the gateway is enabled.
+const inferenceRouteOptions = agenticConfig.enabled ? { bodyLimit: agenticConfig.maxBodyBytes } : {};
+app.post<{ Body: ChatCompletionsRequest }>('/v1/chat/completions', inferenceRouteOptions, async (request, reply) =>
   handleChatCompletionsRequest(request, reply, 'openai'),
 );
-app.post<{ Body: ChatCompletionsRequest }>('/chat/completions', async (request, reply) =>
+app.post<{ Body: ChatCompletionsRequest }>('/chat/completions', inferenceRouteOptions, async (request, reply) =>
   handleChatCompletionsRequest(request, reply, 'gemrouter'),
 );
+
+// ---- Agentic gateway: Anthropic Messages surface, client session control, admin ----
+app.post('/v1/messages', inferenceRouteOptions, async (request, reply) => {
+  const access = await ensureClientAccess(request, reply);
+  if (!access) return reply;
+  try { return await agenticGateway.handle('messages', request, reply, access.app); } finally { access.release(); }
+});
+app.post('/v1/messages/count_tokens', inferenceRouteOptions, async (request, reply) => {
+  const access = await ensureClientAccess(request, reply);
+  if (!access) return reply;
+  try { return agenticGateway.countTokens(access.app, request.body); }
+  catch (error) {
+    const known = error as { statusCode?: number; type?: string; message?: string };
+    return reply.code(known.statusCode ?? 400).send({ type: 'error', error: { type: known.type ?? 'invalid_request_error', message: known.message ?? 'Invalid request' } });
+  } finally { access.release(); }
+});
+app.get('/v1/agentic/models', async (request, reply) => {
+  const access = await ensureClientAccess(request, reply);
+  if (!access) return reply;
+  try {
+    const policy = access.app.agentic;
+    return { object: 'list', enabled: Boolean(agenticConfig.enabled && agentic.settings.value.enabled && policy?.enabled),
+      data: policy?.enabled ? agenticGateway.capabilityMatrix((modelId) => appStore.isModelAllowed(access.app, modelId)) : [] };
+  } finally { access.release(); }
+});
+app.get('/v1/agentic/sessions', async (request, reply) => {
+  const access = await ensureClientAccess(request, reply);
+  if (!access) return reply;
+  try { return { object: 'list', data: agentic.bridge?.listSessions(access.app.id) ?? [] }; } finally { access.release(); }
+});
+app.delete<{ Params: { id: string } }>('/v1/agentic/sessions/:id', async (request, reply) => {
+  const access = await ensureClientAccess(request, reply);
+  if (!access) return reply;
+  try {
+    const cancelled = await agentic.bridge?.cancel(request.params.id, access.app.id);
+    if (!cancelled) return sendError(reply, 404, { message: 'Session not found', type: 'not_found_error', code: 'session_not_found' });
+    audit.write({ type: 'agentic.session.cancelled', requestId: request.id, appId: access.app.id, route: '/v1/agentic/sessions/:id', statusCode: 200, latencyMs: Date.now() - getStartedAt(request) });
+    return { id: request.params.id, cancelled: true };
+  } finally { access.release(); }
+});
+app.get('/admin/agentic', async (request, reply) => {
+  if (!ensureAdmin(request, reply)) return reply;
+  return { ok: true, ...agenticGateway.status(), apps: appStore.list().map((record) => ({ id: record.id, name: record.name, revoked: Boolean(record.revokedAt), agentic: record.agentic ?? null })) };
+});
+app.post<{ Body: Record<string, unknown> }>('/admin/agentic/settings', async (request, reply) => {
+  if (!ensureAdmin(request, reply)) return reply;
+  try {
+    const value = agentic.settings.update(request.body ?? {});
+    audit.write({ type: 'admin.agentic.settings', requestId: request.id, route: '/admin/agentic/settings', statusCode: 200, latencyMs: Date.now() - getStartedAt(request), details: { ...value } });
+    if (!value.codexBridge || !value.enabled) await agentic.bridge?.closeAll();
+    return { ok: true, settings: value };
+  } catch (error) {
+    return sendError(reply, 400, { message: error instanceof Error ? error.message : 'Invalid settings', type: 'invalid_request_error', code: 'invalid_agentic_settings' });
+  }
+});
+app.post<{ Params: { id: string } }>('/admin/agentic/sessions/:id/cancel', async (request, reply) => {
+  if (!ensureAdmin(request, reply)) return reply;
+  const cancelled = await agentic.bridge?.cancel(request.params.id);
+  if (!cancelled) return sendError(reply, 404, { message: 'Session not found', type: 'not_found_error', code: 'session_not_found' });
+  audit.write({ type: 'admin.agentic.session.cancelled', requestId: request.id, route: '/admin/agentic/sessions/:id/cancel', statusCode: 200, latencyMs: Date.now() - getStartedAt(request) });
+  return { ok: true, id: request.params.id, cancelled: true };
+});
 
 // Embeddings: served by configured Google free-tier embedding models (with quota pooling)
 // and/or local Ollama embedding model when enabled.
@@ -4314,7 +4424,7 @@ async function handleVideoRequest(
 }
 app.post<{ Body: { model?: string; prompt?: string; size?: string } }>('/v1/videos', async (request, reply) => handleVideoRequest(request, reply));
 app.post<{ Body: { model?: string; prompt?: string; size?: string } }>('/videos', async (request, reply) => handleVideoRequest(request, reply));
-app.post<{ Body: ResponsesRequest }>('/v1/responses', async (request, reply) => handleResponsesRequest(request, reply));
+app.post<{ Body: ResponsesRequest }>('/v1/responses', inferenceRouteOptions, async (request, reply) => handleResponsesRequest(request, reply));
 app.post<{ Body: ImageGenerationsRequest }>('/v1/images/generations', async (request, reply) =>
   handleImageGenerationsRequest(request, reply, 'openai'),
 );
@@ -4394,6 +4504,7 @@ app.post<{
     name?: string;
     allowedOrigins?: string[];
     modelAccess?: string;
+    agentic?: unknown;
     codexEnabled?: boolean;
     codexReasoningEffort?: string;
     codexFallbackEnabled?: boolean;
@@ -4439,7 +4550,11 @@ app.post<{
       param: 'allowedModels',
     });
   }
+  try { sanitizeAgenticPolicy(body.agentic); } catch (error) {
+    return sendError(reply, 400, { message: error instanceof Error ? error.message : 'Invalid agentic policy', type: 'invalid_request_error', code: 'invalid_agentic_policy', param: 'agentic' });
+  }
   const created = appStore.create({
+    agentic: body.agentic,
     codexEnabled: body.codexEnabled, codexReasoningEffort: body.codexReasoningEffort, codexFallbackEnabled: body.codexFallbackEnabled,
     codexAccountId: body.codexAccountId, codexAccountFallbackEnabled: body.codexAccountFallbackEnabled,
     name: String(body.name ?? '').trim() || 'local-app',
@@ -4479,6 +4594,7 @@ app.put<{
     name?: string;
     allowedOrigins?: string[];
     modelAccess?: string;
+    agentic?: unknown;
     codexEnabled?: boolean;
     codexReasoningEffort?: string;
     codexFallbackEnabled?: boolean;
@@ -4517,7 +4633,13 @@ app.put<{
       param: 'allowedModels',
     });
   }
+  if (body.agentic !== null) {
+    try { sanitizeAgenticPolicy(body.agentic); } catch (error) {
+      return sendError(reply, 400, { message: error instanceof Error ? error.message : 'Invalid agentic policy', type: 'invalid_request_error', code: 'invalid_agentic_policy', param: 'agentic' });
+    }
+  }
   const updated = appStore.update(request.params.id, {
+    agentic: body.agentic,
     codexEnabled: body.codexEnabled, codexReasoningEffort: body.codexReasoningEffort, codexFallbackEnabled: body.codexFallbackEnabled,
     codexAccountId: body.codexAccountId, codexAccountFallbackEnabled: body.codexAccountFallbackEnabled,
     name: typeof body.name === 'string' ? body.name : undefined,

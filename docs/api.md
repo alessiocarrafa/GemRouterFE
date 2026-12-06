@@ -30,7 +30,9 @@ The paths below are relative to the origin. Client routes require an app key. A 
 | --- | --- | --- |
 | `GET /v1/models`, `GET /models` | App key | App-filtered model list. A Decision entry includes its native endpoint. |
 | `POST /v1/chat/completions`, `POST /chat/completions` | Nonempty `messages` array, optional `model` | Chat completion or server-sent events (SSE). |
-| `POST /v1/responses` | `input` text or messages, optional `instructions`, `model`, `max_output_tokens` | Assistant text in `output[0].content[0].text` or Responses SSE events. |
+| `POST /v1/responses` | `input` text or messages, optional `instructions`, `model`, `max_output_tokens` | Assistant text in `output[0].content[0].text` or Responses SSE events. The legacy text path ignores `previous_response_id`. |
+| `POST /v1/messages`, `POST /v1/messages/count_tokens` | Anthropic Messages request (agentic gateway, opt-in per app) | Message with `text` and `tool_use` blocks or Messages SSE events; `count_tokens` returns a local estimate. |
+| `GET /v1/agentic/models`, `GET /v1/agentic/sessions`, `DELETE /v1/agentic/sessions/:id` | App key | Tool-capable models visible to the app; the app's own Codex bridge sessions. |
 | `POST /v1beta/decisions` | `model`, `input`, `questions` | Typed `answers` keyed by question ID and native Google `usage` when supplied. |
 | `POST /v1/images/generations`, `POST /images/generations` | Authorized image model, `prompt`, optional `size`, `n: 1`, `response_format` | Gemini returns `data[0].b64_json` by default or a data URL for `url`. Agnes returns a provider URL. |
 | `POST /v1/embeddings`, `POST /embeddings` | Configured local embedding `model` and `input` as one string or an array of strings | `data[].embedding` vectors with indices, model and estimated input usage. |
@@ -43,7 +45,7 @@ GemRouter and DeepSeek share the unversioned model, chat and image routes. Eithe
 
 ## Messages, streaming and usage
 
-Chat accepts the roles `system`, `developer`, `user` and `assistant`. The router maps `developer` to `system`. Send the conversation history the model should use on each request. The supported text contract is one completion per request. Nonempty tool lists are rejected. For structured text, provide `response_format` on chat or `text.format` on Responses and validate the returned JSON against your schema. Use the local vision endpoint for image interpretation through Ollama. It accepts an `image_url` content part with a base64 data URL alongside the user's text.
+Chat accepts the roles `system`, `developer`, `user` and `assistant`. The router maps `developer` to `system`. Send the conversation history the model should use on each request. The supported text contract is one completion per request. Tool calling (`tools`, `tool_calls`, `role: tool`, Responses function items and the Anthropic-compatible `/v1/messages`) is served by the optional agentic gateway. When it is disabled or the app has no `agentic` grant, tool requests fail with `tool_calling_disabled` or `agentic_not_enabled`. [Agentic gateway](agentic-gateway.md) For structured text, provide `response_format` on chat or `text.format` on Responses and validate the returned JSON against your schema. Use the local vision endpoint for image interpretation through Ollama. It accepts an `image_url` content part with a base64 data URL alongside the user's text.
 
 For chat SSE, set `stream: true`, read `choices[].delta.content`, and consume the stream through its terminal event. Set `stream_options.include_usage: true` to request a usage chunk when available. Responses streams emit events such as `response.output_text.delta` and `response.completed`. Ollama streams use one JSON object per line and a final `done: true` record. The Gemini and Codex clients buffer the provider result before delivering generated text. Applications consuming streams should handle errors after the initial HTTP 200.
 

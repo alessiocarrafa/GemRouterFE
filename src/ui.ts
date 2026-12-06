@@ -2022,6 +2022,40 @@ export function renderAppShell(input: {
           </div>
         </section>
 
+        <section class="panel section" id="agentic-section">
+          <div class="section-head">
+            <div>
+              <div class="section-title-row"><span class="sec-num" aria-hidden="true">ADM.04A</span><h3 class="section-title">${svgIcon('api')} Agentic Gateway</h3></div>
+              <p class="section-copy">Tool-calling transport for external agent harnesses. Tools always execute in the client harness; the gateway only translates, routes and audits. Unavailable capabilities are shown as unavailable.</p>
+            </div>
+            <div class="section-head-actions">
+              <div id="agentic-pills" class="meta-row"></div>
+              <button type="button" class="secondary section-toggle" data-section-toggle="agentic-section-body" aria-controls="agentic-section-body" aria-expanded="false">
+                <span class="section-toggle-label">Expand</span>
+                <span class="section-toggle-arrow" aria-hidden="true">▸</span>
+              </button>
+            </div>
+          </div>
+          <div id="agentic-section-body" class="section-body hidden">
+            <div class="button-row" style="margin-bottom:10px">
+              <button type="button" class="secondary" data-agentic-toggle="enabled">Toggle tool calling</button>
+              <button type="button" class="secondary" data-agentic-toggle="messagesSurface">Toggle /v1/messages</button>
+              <button type="button" class="secondary" data-agentic-toggle="codexBridge">Toggle Codex bridge</button>
+            </div>
+            <div id="agentic-status" class="footer-note"></div>
+            <h4 class="section-title" style="margin-top:12px">Model capability matrix</h4>
+            <div class="table-wrap"><table class="table responsive-table" id="agentic-matrix"><tbody><tr><td>Loading…</td></tr></tbody></table></div>
+            <h4 class="section-title" style="margin-top:12px">Provider adapters</h4>
+            <div class="table-wrap"><table class="table responsive-table" id="agentic-providers"><tbody></tbody></table></div>
+            <h4 class="section-title" style="margin-top:12px">Active agentic sessions (Codex bridge)</h4>
+            <div class="table-wrap"><table class="table responsive-table" id="agentic-sessions"><tbody></tbody></table></div>
+            <h4 class="section-title" style="margin-top:12px">Per-app grants</h4>
+            <div class="table-wrap"><table class="table responsive-table" id="agentic-apps"><tbody></tbody></table></div>
+            <h4 class="section-title" style="margin-top:12px">Router and bridge counters</h4>
+            <div id="agentic-counters" class="mono-box"></div>
+          </div>
+        </section>
+
         <section class="panel section">
           <div class="section-head">
             <div>
@@ -4342,6 +4376,70 @@ export function renderAppShell(input: {
         }
       }
 
+      async function loadAgentic() {
+        const pills = document.getElementById('agentic-pills');
+        const matrix = document.getElementById('agentic-matrix');
+        if (!pills || !matrix) return;
+        let data;
+        try { data = await request('/admin/agentic'); } catch (error) {
+          pills.innerHTML = '<span class="chip warn">agentic: unavailable</span>';
+          return;
+        }
+        state.agentic = data;
+        const pill = function(label, on) { return '<span class="chip ' + (on ? 'good' : 'warn') + '">' + escapeHtml(label) + ': ' + (on ? 'on' : 'off') + '</span>'; };
+        pills.innerHTML = pill('tools', data.enabled) + pill('messages', data.configured.anthropicSurface && data.runtime.messagesSurface)
+          + pill('codex bridge', data.configured.codexBridge && data.runtime.codexBridge);
+        document.getElementById('agentic-status').textContent = 'Env ceiling: tools ' + (data.configured.enabled ? 'allowed' : 'disabled')
+          + ', /v1/messages ' + (data.configured.anthropicSurface ? 'allowed' : 'disabled') + ', Codex bridge ' + (data.configured.codexBridge ? 'allowed' : 'disabled')
+          + '. Content retention: ' + data.contentRetention + '. Runtime toggles can only narrow the env configuration.';
+        const yes = function(value) { return value === true ? '✔' : value === false ? '—' : escapeHtml(String(value)); };
+        const caps = ['functionTools', 'customTools', 'parallelToolCalls', 'toolChoiceRequired', 'toolChoiceNamed', 'strictSchemas', 'structuredOutputs', 'vision', 'toolResultImages', 'toolResultErrorFlag', 'streaming'];
+        matrix.innerHTML = '<thead><tr><th>Model</th><th>Provider</th>' + caps.map(function(cap) { return '<th>' + escapeHtml(cap) + '</th>'; }).join('') + '</tr></thead><tbody>'
+          + (data.capabilityMatrix.length ? data.capabilityMatrix.map(function(row) {
+            return '<tr><td class="mono">' + escapeHtml(row.id) + '</td><td>' + escapeHtml(row.provider) + '</td>' + caps.map(function(cap) { return '<td>' + yes(row.capabilities[cap]) + '</td>'; }).join('') + '</tr>';
+          }).join('') : '<tr><td colspan="13">No tool-capable model is configured.</td></tr>') + '</tbody>';
+        document.getElementById('agentic-providers').innerHTML = '<thead><tr><th>Adapter</th><th>Kind</th><th>Enabled</th><th>Models</th><th>Requests</th><th>Failures</th><th>Tool calls</th><th>Last error</th></tr></thead><tbody>'
+          + data.providers.map(function(provider) {
+            const d = provider.diagnostics || {};
+            return '<tr><td>' + escapeHtml(provider.label) + '</td><td>' + escapeHtml(provider.kind) + '</td><td>' + yes(provider.enabled) + '</td><td>' + provider.models + '</td><td>'
+              + (d.requests ?? d.turnsStarted ?? 0) + '</td><td>' + (d.failures ?? 0) + '</td><td>' + (d.toolCalls ?? d.toolCallsIssued ?? 0) + '</td><td>' + escapeHtml(String(d.lastError || '')) + '</td></tr>';
+          }).join('') + '</tbody>';
+        const sessions = data.bridge ? data.bridge.sessions : [];
+        document.getElementById('agentic-sessions').innerHTML = '<thead><tr><th>Session</th><th>App</th><th>Model</th><th>Status</th><th>Age</th><th>Turns</th><th>Tool calls</th><th>Results (failed)</th><th>Pending</th><th></th></tr></thead><tbody>'
+          + (sessions.length ? sessions.map(function(session) {
+            return '<tr><td class="mono">' + escapeHtml(session.id.slice(0, 18)) + '…</td><td>' + escapeHtml(session.appId) + '</td><td>' + escapeHtml(session.model) + '</td><td>' + escapeHtml(session.status)
+              + '</td><td>' + Math.round(session.ageMs / 1000) + 's</td><td>' + session.turns + '</td><td>' + session.toolCalls + '</td><td>' + session.toolResults + ' (' + session.failedToolResults + ')</td><td>'
+              + session.pendingToolCalls + '</td><td><button type="button" class="warn" data-agentic-cancel="' + escapeHtml(session.id) + '">Cancel</button></td></tr>';
+          }).join('') : '<tr><td colspan="10">' + (data.bridge ? 'No active sessions.' : 'Codex bridge (Mode B) is not enabled.') + '</td></tr>') + '</tbody>';
+        document.getElementById('agentic-apps').innerHTML = '<thead><tr><th>App</th><th>Tools</th><th>Providers</th><th>Tool allowlist</th><th>Codex bridge</th><th>/v1/messages</th></tr></thead><tbody>'
+          + data.apps.filter(function(app) { return !app.revoked; }).map(function(app) {
+            const policy = app.agentic || {};
+            return '<tr><td>' + escapeHtml(app.name) + '</td><td>' + yes(Boolean(policy.enabled)) + '</td><td>' + escapeHtml((policy.providers || []).join(', ') || '—') + '</td><td>'
+              + escapeHtml((policy.toolAllowlist || []).join(', ') || 'any valid name') + '</td><td>' + yes(Boolean(policy.codexBridge)) + '</td><td>' + yes(Boolean(policy.messagesSurface)) + '</td></tr>';
+          }).join('') + '</tbody>';
+        const counters = Object.assign({}, data.router, { recentErrors: (data.router.recentErrors || []).slice(0, 10) });
+        document.getElementById('agentic-counters').textContent = JSON.stringify({ router: counters, bridge: data.bridge ? Object.fromEntries(Object.entries(data.bridge).filter(function(entry) { return entry[0] !== 'sessions'; })) : null,
+          continuationEntries: data.continuationEntries, limits: data.limits, unsupported: data.unsupported }, null, 2);
+      }
+
+      document.addEventListener('click', async function(event) {
+        const target = event.target instanceof Element ? event.target : null;
+        const toggle = target && target.closest('[data-agentic-toggle]');
+        const cancel = target && target.closest('[data-agentic-cancel]');
+        if (!toggle && !cancel) return;
+        try {
+          if (toggle) {
+            const key = toggle.getAttribute('data-agentic-toggle');
+            const current = state.agentic && state.agentic.runtime ? state.agentic.runtime[key] : true;
+            await request('/admin/agentic/settings', { method: 'POST', body: JSON.stringify({ [key]: !current }) });
+          } else {
+            await request('/admin/agentic/sessions/' + encodeURIComponent(cancel.getAttribute('data-agentic-cancel')) + '/cancel', { method: 'POST', body: '{}' });
+          }
+        } finally {
+          await loadAgentic();
+        }
+      });
+
       async function loadAdminSummary() {
         if (state.adminRefreshInFlight) return;
         state.adminRefreshInFlight = true;
@@ -4374,6 +4472,7 @@ export function renderAppShell(input: {
           renderBackendDiagnostics(data);
           renderProviderState(data);
           renderStats(data.stats);
+          void loadAgentic();
           loadAccounts();
           loadProxyConfig();
           loadModelsConfig();

@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { isCodexRequest, isCodexReasoningEffort } from '../codex/models.js';
+import { sanitizeAgenticPolicy, type AppAgenticPolicy } from '../agentic/policy.js';
 
 export type AppModelAccess = 'all' | 'custom';
 export type AppCodexAccountId = 'account-1' | 'account-2' | 'account-3';
@@ -19,6 +20,8 @@ export interface ApiAppRecord {
   codexFallbackEnabled?: boolean;
   codexAccountId?: AppCodexAccountId;
   codexAccountFallbackEnabled?: boolean;
+  /** Agentic (tool calling) grants; absent means denied. */
+  agentic?: AppAgenticPolicy;
   sessionNamespace: string;
   rateLimitPerMinute: number;
   maxConcurrency: number;
@@ -28,6 +31,7 @@ export interface ApiAppRecord {
 }
 
 interface CreateAppInput {
+  agentic?: unknown;
   codexEnabled?: boolean;
   codexReasoningEffort?: string;
   codexFallbackEnabled?: boolean;
@@ -44,6 +48,8 @@ interface CreateAppInput {
 }
 
 interface UpdateAppInput {
+  /** `null` removes every agentic grant. */
+  agentic?: unknown;
   codexEnabled?: boolean;
   codexReasoningEffort?: string;
   codexFallbackEnabled?: boolean;
@@ -234,6 +240,8 @@ export class AppStore {
       updatedAt: timestamp,
     };
     applyCodexAccountPolicy(record, input);
+    const agentic = sanitizeAgenticPolicy(input.agentic);
+    if (agentic) record.agentic = agentic;
     this.state.apps.push(record);
     this.save();
     return { record, rawKey };
@@ -416,6 +424,11 @@ export class AppStore {
     if (typeof input.codexEnabled === 'boolean') current.codexEnabled = input.codexEnabled;
     if (typeof input.codexFallbackEnabled === 'boolean') current.codexFallbackEnabled = input.codexFallbackEnabled;
     applyCodexAccountPolicy(current, input);
+    if (input.agentic === null) delete current.agentic;
+    else if (input.agentic !== undefined) {
+      const agentic = sanitizeAgenticPolicy(input.agentic);
+      if (agentic) current.agentic = agentic;
+    }
     if (input.codexReasoningEffort !== undefined) {
       current.codexReasoningEffort = input.codexReasoningEffort;
     }

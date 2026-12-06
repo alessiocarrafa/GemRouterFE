@@ -98,6 +98,19 @@ export class CodexAccounts implements LLMClient {
     entry.usageEpoch++; entry.usage = { status: 'idle', result: null, error: null };
     try { return await action(entry); } finally { entry.managing = false; }
   }
+  /**
+   * Mode B: a dedicated bridge-mode runtime sharing an authenticated account's private
+   * profile. The caller owns and must close it. Never used for Mode A text inference.
+   */
+  createBridgeRuntime(accountId?: string): CodexRuntime {
+    if (this.maintenance) throw new CodexRuntimeError('codex_busy');
+    if (!this.initialized) throw new CodexRuntimeError('codex_disabled');
+    const entry = this.entry(accountId);
+    if (entry.managing || !entry.runtime.cachedStatus().authenticated) throw new CodexRuntimeError('codex_account_not_ready');
+    if (entry.provider.quotaState().depleted) throw new CodexRuntimeError('codex_quota_depleted');
+    const profile = entry.id === 'account-1' ? this.config.profileDirectory : join(this.config.privateDirectory, `codex-${entry.id}`);
+    return this.factory(profile, { ...this.runtimeOverride, bridge: true });
+  }
   async refresh() { if (!this.maintenance) await Promise.all([...this.entries.values()].map((e) => e.managing ? Promise.resolve() : e.provider.refresh())); }
   async refreshAccount(id?: string) {
     const entry = this.entry(id);

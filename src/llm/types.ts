@@ -60,6 +60,11 @@ export interface LLMOptions {
   signal?: AbortSignal;
   /** Absolute epoch-ms deadline for the whole request; backends clamp their timeouts to it. */
   deadline?: number;
+  /**
+   * Provider-native request body built by the agentic Gemini adapter (contents, tools,
+   * toolConfig). Only the Gemini client reads it; when set, `messages` size quota admission only.
+   */
+  agenticBody?: Record<string, unknown>;
 }
 
 export interface LLMResponse {
@@ -95,6 +100,10 @@ export interface LLMResponse {
   fallbackReason?: string;
   fallbackAttempts?: LLMFallbackAttempt[];
   latencyMs?: number;
+  /** Raw provider parts, returned only for agentic requests (opts.agenticBody). */
+  rawParts?: unknown[];
+  /** Untranslated provider finish reason, returned only for agentic requests. */
+  rawFinishReason?: string;
 }
 
 export interface LLMStreamChunk {

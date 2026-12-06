@@ -207,6 +207,7 @@ export function buildGeminiThinkingConfig(modelId: string | undefined, opts?: LL
 }
 
 export function buildGeminiGenerationBody(messages: LLMMessage[], opts?: LLMOptions): Record<string, unknown> {
+  if (opts?.agenticBody) return buildAgenticGenerationBody(opts.agenticBody, opts);
   const semanticMessages = opts?.semanticProfile ? applySemanticPrompt(messages, opts.semanticProfile) : messages;
   const systemTexts = semanticMessages.filter((message) => message.role === 'system').map((message) => message.content.trim()).filter(Boolean);
   const contents = semanticMessages
@@ -249,6 +250,16 @@ export function buildGeminiGenerationBody(messages: LLMMessage[], opts?: LLMOpti
   }
   if (Object.keys(generationConfig).length > 0) body.generationConfig = generationConfig;
   return body;
+}
+
+/** Agentic body: contents/tools come from the agentic adapter; sampling and thinking keep model rules. */
+function buildAgenticGenerationBody(agenticBody: Record<string, unknown>, opts: LLMOptions): Record<string, unknown> {
+  const textOnly = buildGeminiGenerationBody([{ role: 'user', content: '' }], { ...opts, agenticBody: undefined, semanticProfile: undefined });
+  const generationConfig = {
+    ...((textOnly.generationConfig as Record<string, unknown> | undefined) ?? {}),
+    ...((agenticBody.generationConfig as Record<string, unknown> | undefined) ?? {}),
+  };
+  return { ...agenticBody, ...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {}) };
 }
 
 function extractParts(payload: GeminiGenerateResponse): Array<{
@@ -1131,10 +1142,15 @@ export function createGeminiApiClient(config: GeminiApiProviderConfig): LLMClien
           const finishReason = normalizeFinishReason(gemini);
           const images = extractImages(gemini);
           const usage = gemini.usageMetadata;
+          const agentic = Boolean(effectiveOptions?.agenticBody);
+          const hasFunctionCall = agentic && extractParts(gemini).some((part) => Boolean((part as { functionCall?: unknown }).functionCall));
+          const rawFinishReason = gemini.candidates?.[0]?.finishReason?.trim().toUpperCase() ?? '';
+          const agenticTerminal = agentic && ['MISSING_THOUGHT_SIGNATURE', 'MALFORMED_FUNCTION_CALL', 'UNEXPECTED_TOOL_CALL'].includes(rawFinishReason);
 
           // An empty completion (no text, no image) is never a real success. This happens when
           // the model truncates to the output-token limit before emitting visible text.
-          if (content.trim().length === 0 && images.length === 0) {
+          // Agentic tool-call-only turns and agentic terminal reasons are surfaced to the adapter.
+          if (content.trim().length === 0 && images.length === 0 && !hasFunctionCall && !agenticTerminal) {
             // HTTP 200 still consumed upstream RPM/RPD/TPM. Complete this reservation
             // before any retry; the next loop iteration must reserve a new requestId.
             ledger.markSuccess({
@@ -1212,6 +1228,7 @@ export function createGeminiApiClient(config: GeminiApiProviderConfig): LLMClien
                 ? (lastProviderError?.code ?? `fallback_model:${requestedModel}`)
                 : undefined,
             fallbackAttempts: fallbackAttempts.length > 0 ? fallbackAttempts : undefined,
+            ...(agentic ? { rawParts: extractParts(gemini), rawFinishReason } : {}),
           };
         } catch (error) {
           const hedgeCancelled = error instanceof LLMHedgeCancelled ||
